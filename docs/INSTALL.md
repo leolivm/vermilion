@@ -83,6 +83,19 @@ not only for WindowServer. Side effects seen on the reference machine:
 Generate your own SMBIOS with GenSMBIOS or macserial and put it in `PlatformInfo > Generic`. Never reuse someone
 else's serial, MLB, ROM or UUID. The reference machine uses the `MacPro7,1` model.
 
+### In a virtual machine (QEMU/KVM with VFIO)
+
+Metal for apps (the daemon's mode without a desktop arm, section 8.1) works in a macOS 26.7.3 guest with the card
+passed through and no monitor attached: the desktop stays on the emulated VGA, `metaltest` passes and offscreen
+rendering works. The host setup it was verified with:
+
+- BAR0 resized to 256 MiB before the VM starts (`echo 8 > /sys/bus/pci/devices/<gpu>/resource0_resize`, with no driver
+  bound).
+- The GPU on the root bus (`pcie.0`). Behind a PCIe root port macOS did not see the card.
+- Option ROM off (`rombar=0`).
+
+This setup runs without AMFIPass, with the boot-args of the table above.
+
 ## 2. Build and fetch the firmware
 
 Build every component as described in [BUILD.md](BUILD.md). The outputs land in `build/` (or `$VERMILION_OUT`):
@@ -95,6 +108,7 @@ Build every component as described in [BUILD.md](BUILD.md). The outputs land in 
 | `libnvmtl_translate.dylib` (shader translator, LGPL-3.0-or-later, [src/translator](../src/translator/README.md)) | `scripts/build/translator.sh` | next to `NVMTLDriver` (section 5) |
 | `libvulkan_radeon.dylib` (RADV) | `scripts/build/radv.sh apply`, then `scripts/build/radv.sh` | `/Library/GPUBundles/nvmtl` (section 5) |
 | `libphxdec_hevc.dylib`, `libavcodec_phx.61.dylib`, `libavutil_phx.59.dylib` (optional video decode) | `scripts/build/phxdec.sh` | next to `NVMTLDriver` (section 5.5) |
+| `air-runtime/libLLVM.dylib` | `scripts/build/airllvm.sh` | `/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/air-runtime` (section 5.4) |
 | `phxctl`, `mesboot` | `scripts/build/tools.sh` | `/usr/local/sbin` and `~/gpu` (section 6) |
 | `metaltest` (Metal-device probe) | `scripts/build/metaltest.sh` | `~/gpu` (section 6) |
 
@@ -211,21 +225,23 @@ device, and the boot falls back to the firmware framebuffer.**
 
 ### 5.2 Runtime pieces Vermilion does not ship
 
-- **The `NVMTLDriver.bundle` skeleton** (its `Info.plist` and resources). Vermilion builds only the executable that
-  goes into `Contents/MacOS`. On the reference machine the bundle came from NullMoth's driver package (the bundle that
-  nullarc's install script stages is NullMoth 2.4.1), and Vermilion's executable replaced the one inside it. You need
-  an existing `NVMTLDriver.bundle` in `/Library/GPUBundles` before step 5.3 (unverified: a minimal hand-written
-  `Info.plist` has not been tested).
+- **The `NVMTLDriver.bundle` skeleton.** The plugin needs only an `Info.plist` with `CFBundleExecutable` and
+  `NSPrincipalClass`: [`src/metal-plugin/Info.plist`](../src/metal-plugin/Info.plist). Copy it before step 5.3:
+
+  ```sh
+  sudo mkdir -p /Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS
+  sudo cp src/metal-plugin/Info.plist /Library/GPUBundles/NVMTLDriver.bundle/Contents/
+  ```
+
 - **`spirv-val`** (SPIRV-Tools) is **not needed at run time.** The plugin calls the translator through `nvmtl_translate`
   (`src/translator/wrapper/src/lib.rs`), and that path (`translate_native_no_retry*` in
   `src/translator/translator/src/lib.rs`) never runs `spirv-val`. The reference machine has no `spirv-val` in any of the
   searched paths and the accelerated desktop works. Only the translator's own library entry points, command-line
   examples and tests validate with it: install Homebrew's `spirv-tools` (or set `METAL2VULKAN_SPIRV_VAL` to an absolute
   path) if you run those.
-- **`/Library/GPUBundles/nvmtl/air-opt`**, an LLVM tool from Apple's Metal toolchain. The plugin spawns it only when
-  it cannot read a shader's AIR in memory; it is an Apple binary and is not redistributed. Copy it from your own
-  Xcode / Metal toolchain if you need it (unverified: how often the fallback is hit, and where the reference
-  machine's copy came from).
+- **`/Library/GPUBundles/nvmtl/air-opt`**, an LLVM tool from Apple's Metal toolchain. It is only a fallback for the
+  in-process reader `air-runtime/libLLVM.dylib` of section 5.4; it is an Apple binary and is not redistributed. With
+  neither of the two, every shader library fails with `newLibraryWithData: translation produced nothing`.
 - **The Vulkan loader** `/Library/GPUBundles/nvmtl/libvulkan.dylib` with `radeon_icd.json`. The plugin uses it only when
   it cannot open `libvulkan_radeon.dylib` directly, so it is optional.
 
@@ -252,6 +268,14 @@ sudo mkdir -p /Library/GPUBundles/nvmtl
 sudo cp build/libvulkan_radeon.dylib /Library/GPUBundles/nvmtl/libvulkan_radeon.dylib.new
 sudo chown root:wheel /Library/GPUBundles/nvmtl/libvulkan_radeon.dylib.new
 sudo mv /Library/GPUBundles/nvmtl/libvulkan_radeon.dylib.new /Library/GPUBundles/nvmtl/libvulkan_radeon.dylib
+```
+
+Install the AIR bitcode reader next to the plugin:
+
+```sh
+sudo mkdir -p /Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/air-runtime
+sudo cp build/air-runtime/libLLVM.dylib /Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/air-runtime/
+sudo chown -R root:wheel /Library/GPUBundles/NVMTLDriver.bundle
 ```
 
 (Keep the previous copies in `~/vermilion-rollback` first, as in 5.3.)
